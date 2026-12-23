@@ -243,6 +243,12 @@ export function EditableItemList<T extends Record<string, unknown>>({
 
     const result = await onSave(finalRow);
     setPending((prev) => ({ ...prev, [key]: false }));
+    // Si el guardado falla, el selector de archivo tiene que quedar habilitado.
+    setUploadingKeys((prev) => {
+      const next = { ...prev };
+      for (const field of mediaFields) delete next[fieldKey(row, field)];
+      return next;
+    });
 
     if (result.error) {
       setErrors((prev) => ({ ...prev, [key]: result.error ?? "" }));
