@@ -11,10 +11,15 @@ export type NovedadMutationResult = {
   error?: string;
 };
 
-const UPSERT = `
+const INSERT = `
 INSERT INTO novedades (id, title, excerpt, category, source, date, href, image_url)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-ON CONFLICT (id) DO UPDATE SET
+`;
+
+// Un alta nunca pisa lo que ya existe.
+const CREATE = `${INSERT}ON CONFLICT (id) DO NOTHING`;
+
+const UPSERT = `${INSERT}ON CONFLICT (id) DO UPDATE SET
   title = EXCLUDED.title,
   excerpt = EXCLUDED.excerpt,
   category = EXCLUDED.category,
@@ -26,6 +31,7 @@ ON CONFLICT (id) DO UPDATE SET
 
 export async function saveNovedad(
   input: Novedad,
+  options: { create?: boolean } = {},
 ): Promise<NovedadMutationResult> {
   if (!(await isAdminSession())) {
     return { error: "Sesión expirada. Volvé a ingresar." };
@@ -48,7 +54,7 @@ export async function saveNovedad(
   }
 
   try {
-    await pool.query(UPSERT, [
+    const result = await pool.query(options.create ? CREATE : UPSERT, [
       id,
       novedad.title,
       novedad.excerpt,
@@ -58,6 +64,9 @@ export async function saveNovedad(
       novedad.href,
       novedad.imageUrl ?? null,
     ]);
+    if (result.rowCount === 0) {
+      return { error: "Ya hay una novedad con ese título. Usá otro título." };
+    }
     await pool.query(
       `INSERT INTO novedad_categorias (name) VALUES ($1)
        ON CONFLICT (name) DO NOTHING`,

@@ -93,7 +93,22 @@ main {
   animation: scale-in 0.35s ease-out both;
 }
 
+@keyframes drawer-in {
+  from {
+    transform: translateX(2rem);
+    opacity: 0;
+  }
+}
+
+.admin-drawer[open] {
+  animation: drawer-in 0.22s ease-out;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .admin-drawer[open] {
+    animation: none;
+  }
+
   html {
     scroll-behavior: auto;
   }

@@ -11,10 +11,15 @@ export type ProjectMutationResult = {
   error?: string;
 };
 
-const UPSERT = `
+const INSERT = `
 INSERT INTO projects (slug, title, description, video, year, tags, href, seo_title, highlights)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-ON CONFLICT (slug) DO UPDATE SET
+`;
+
+// Un alta nunca pisa lo que ya existe.
+const CREATE = `${INSERT}ON CONFLICT (slug) DO NOTHING`;
+
+const UPSERT = `${INSERT}ON CONFLICT (slug) DO UPDATE SET
   title = EXCLUDED.title,
   description = EXCLUDED.description,
   video = EXCLUDED.video,
@@ -27,6 +32,7 @@ ON CONFLICT (slug) DO UPDATE SET
 
 export async function saveProject(
   input: Project,
+  options: { create?: boolean } = {},
 ): Promise<ProjectMutationResult> {
   if (!(await isAdminSession())) {
     return { error: "Sesión expirada. Volvé a ingresar." };
@@ -49,7 +55,7 @@ export async function saveProject(
   }
 
   try {
-    await pool.query(UPSERT, [
+    const result = await pool.query(options.create ? CREATE : UPSERT, [
       slug,
       project.title,
       project.description,
@@ -60,6 +66,9 @@ export async function saveProject(
       project.seoTitle ?? null,
       project.highlights,
     ]);
+    if (result.rowCount === 0) {
+      return { error: "Ya hay un proyecto con ese título. Usá otro título." };
+    }
     revalidatePath("/");
     revalidatePath("/projects");
     return {};
