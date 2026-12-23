@@ -2,6 +2,7 @@ import { connection } from "next/server";
 import { Button } from "@/components/ui";
 import { ProjectsCarousel, getProjects } from "@/features/projects";
 import { NovedadesSection, getNovedades } from "@/features/novedades";
+import { serializeJsonLd } from "@/lib/json-ld";
 import { siteConfig } from "@/lib/site";
 
 export default async function Home() {
@@ -16,7 +17,7 @@ export default async function Home() {
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{
-          __html: JSON.stringify({
+          __html: serializeJsonLd({
             "@context": "https://schema.org",
             "@graph": [
               {

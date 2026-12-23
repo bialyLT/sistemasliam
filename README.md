@@ -51,3 +51,13 @@ DATABASE_SSL_INSECURE="true"
 ```
 
 Nunca actives `DATABASE_SSL_INSECURE` en producción.
+
+## Seguridad — ingreso al panel
+
+- Hacen falta `ADMIN_PASSWORD`, `ADMIN_AUTH_SECRET` y `DATABASE_URL`. Si falta
+  alguna, o la base no responde, en producción no se puede ingresar.
+- Límite: 5 intentos por IP y 30 en total cada 15 minutos. El navegador que ya
+  ingresó tiene su propio contador, así un ataque no deja afuera al dueño.
+- Cambiar `ADMIN_PASSWORD` cierra todas las sesiones abiertas.
+
+Comprobaciones: `npm test`, `npm run typecheck` y `npm run lint`.

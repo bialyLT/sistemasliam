@@ -1,6 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { parseNovedad } from "@/lib/content-validation";
 import { getPoolOrNull } from "@/lib/db";
 import { slugify } from "@/lib/utils";
 import { isAdminSession } from "@/features/admin/services/guard";
@@ -24,7 +25,7 @@ ON CONFLICT (id) DO UPDATE SET
 `;
 
 export async function saveNovedad(
-  novedad: Novedad,
+  input: Novedad,
 ): Promise<NovedadMutationResult> {
   if (!(await isAdminSession())) {
     return { error: "Sesión expirada. Volvé a ingresar." };
@@ -36,6 +37,10 @@ export async function saveNovedad(
         "Base de datos no disponible. Configurá DATABASE_URL en .env.local.",
     };
   }
+
+  const parsed = parseNovedad(input);
+  if (parsed.error !== undefined) return { error: parsed.error };
+  const novedad = parsed.value;
 
   const id = slugify(novedad.id) || slugify(novedad.title);
   if (!id) {

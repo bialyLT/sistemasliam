@@ -2,6 +2,7 @@ import { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { GoBack } from "@/components/GoBack";
 import { getNovedades } from "@/features/novedades";
+import { serializeJsonLd } from "@/lib/json-ld";
 import { siteConfig } from "@/lib/site";
 import { relativeTime } from "@/lib/utils";
 
@@ -81,7 +82,7 @@ export default async function NovedadDetail({ params }: PageProps) {
       <article className="mx-auto w-full max-w-3xl px-6 py-12">
           <script
             type="application/ld+json"
-            dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+            dangerouslySetInnerHTML={{ __html: serializeJsonLd(jsonLd) }}
           />
           <GoBack href="/" className="mb-8">
             Volver

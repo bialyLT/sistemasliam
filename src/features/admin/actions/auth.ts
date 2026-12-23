@@ -1,191 +1,86 @@
 "use server";
 
-import { redirect } from "next/navigation";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { cookies, headers } from "next/headers";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { redirect } from "next/navigation";
 import {
+  clearAttempts,
+  clearAttemptsInMemory,
+  purgeOldAttempts,
+  reserveAttempt,
+  reserveAttemptInMemory,
+  type LoginBucket,
+} from "@/features/admin/services/lockout";
+import {
+  createDeviceToken,
   createSessionToken,
+  deviceCookie,
+  isAuthConfigured,
+  readDeviceId,
   sessionCookie,
 } from "@/features/admin/services/session";
-import { getPoolOrNull, ensureSchema } from "@/lib/db";
+import { getClientIp, rateLimitKey } from "@/lib/client-ip";
+import { ensureSchema, getPoolOrNull } from "@/lib/db";
 
 const MAX_ATTEMPTS = 5;
-const LOCK_MS = 15 * 60 * 1000;
+// Suma los intentos de todas las IP desconocidas: frena ataques distribuidos.
+// Los navegadores que ya ingresaron alguna vez no dependen de este contador.
+const MAX_GLOBAL_ATTEMPTS = 30;
 
-// Clave HMAC para comparar passwords en tiempo constante. Se reutiliza
-// ADMIN_AUTH_SECRET (ya usado para firmar la cookie de sesión) en lugar de
-// una constante literal. Fallback a la literal solo para no romper build/dev
-// donde el secret puede no estar definido; en producción se loguea un warning.
-function getPasswordHmacKey(): string {
-  const secret = process.env.ADMIN_AUTH_SECRET;
-  if (!secret && process.env.NODE_ENV === "production") {
-    console.warn(
-      "[auth] WARNING: ADMIN_AUTH_SECRET no está configurado en producción; " +
-        "usando clave HMAC de fallback para comparación de password. " +
-        "Configurar ADMIN_AUTH_SECRET en Vercel.",
-    );
-  }
-  return secret || "admin-password";
-}
-
-// Alerta fuerte (no silenciosa) cuando el lockout cae al fallback en memoria.
-// En serverless (Vercel) cada request puede ir a otra instancia y el Map en
-// memoria nunca acumula: el bloqueo jamás dispara. Solo se loguea en
-// producción para no ensuciar build/dev.
-//
-// Prefijos por caso (para diagnóstico en Vercel Logs):
-//   [auth] DB pool=null    -> DATABASE_URL ausente (getPoolOrNull() === null)
-//   [auth] DB schema-error -> ensureSchema() falló (ver detail)
-//   [auth] DB read-error   -> SELECT en login_attempts falló (ver detail)
-//   [auth] DB write-error  -> INSERT/UPSERT en login_attempts falló (ver detail)
-// El detail incluye String(err) + `code` cuando es un error de pg
-// (ej. 42501 permiso denegado, 42P01 tabla inexistente, ETIMEDOUT /
-// ECONNREFUSED red/pooler/SSL). Nunca incluye secrets: solo nombre del error,
-// mensaje y código.
-function formatDbError(err: unknown): string {
-  if (err instanceof Error) {
-    const code = (err as { code?: unknown }).code;
-    const suffix =
-      typeof code === "string" || typeof code === "number"
-        ? ` (code=${code})`
-        : "";
-    return `${err.name}: ${err.message}${suffix}`;
-  }
-  return String(err);
-}
-
-function warnMemoryFallback(where: string, err?: unknown): void {
-  if (process.env.NODE_ENV !== "production") return;
-  const prefix = where.startsWith("pool-null")
-    ? "[auth] DB pool=null"
-    : where.startsWith("schema")
-      ? "[auth] DB schema-error"
-      : where.startsWith("read")
-        ? "[auth] DB read-error"
-        : where.startsWith("write")
-          ? "[auth] DB write-error"
-          : "[auth] DB error";
-  const detail = err === undefined ? "" : ` detail=${formatDbError(err)}`;
-  console.warn(
-    `${prefix} en ${where}.${detail} ` +
-      "Lockout usando fallback en memoria: el bloqueo por fuerza bruta " +
-      "NO es efectivo en serverless sin BD. " +
-      "Verificar DATABASE_URL y que ensureSchema() haya creado login_attempts.",
-  );
-}
-
-// Fallback en memoria: solo se usa si la BD no está disponible
-// (p. ej. build o DATABASE_URL ausente). En Vercel el bloqueo real
-// persiste en la tabla login_attempts.
-const memoryAttempts = new Map<string, { count: number; lockedUntil: number }>();
+const compareKey = randomBytes(32);
 
 export type LoginState = { error?: string } | null;
 
-function hashPassword(value: string): Buffer {
-  return createHmac("sha256", getPasswordHmacKey()).update(value).digest();
-}
-
 function isValidPassword(input: string, expected: string): boolean {
-  const a = hashPassword(input);
-  const b = hashPassword(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
+  const digest = (value: string) =>
+    createHmac("sha256", compareKey).update(value).digest();
+  return timingSafeEqual(digest(input), digest(expected));
 }
 
-async function getClientIp(): Promise<string> {
-  const h = await headers();
-  return (
-    h.get("x-vercel-forwarded-for")?.split(",")[0]?.trim() ||
-    h.get("x-real-ip")?.trim() ||
-    h.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    "local"
-  );
-}
+type Reservation = "allowed" | "locked" | "unavailable";
 
-type AttemptRecord = { count: number; lockedUntil: number };
-
-async function readAttempt(key: string): Promise<AttemptRecord | null> {
+async function reserveAll(buckets: LoginBucket[]): Promise<Reservation> {
   const pool = await getPoolOrNull();
-  const fallback = async () => {
-    const rec = memoryAttempts.get(key) ?? null;
-    // Un bloqueo expirado se trata como si no existiera (decaimiento):
-    // evita que un solo fallo futuro reactive el bloqueo.
-    if (rec && rec.lockedUntil > 0 && rec.lockedUntil <= Date.now()) {
-      memoryAttempts.delete(key);
-      return null;
-    }
-    return rec;
-  };
+
   if (!pool) {
-    warnMemoryFallback("pool-null:read");
-    return fallback();
+    // En Vercel cada pedido puede ir a otra instancia: contar en memoria no
+    // protege nada, así que en producción no se permite ingresar sin base.
+    if (process.env.NODE_ENV === "production") {
+      console.error("[auth] Ingreso rechazado: falta DATABASE_URL.");
+      return "unavailable";
+    }
+    return buckets.every((bucket) => reserveAttemptInMemory(bucket))
+      ? "allowed"
+      : "locked";
   }
+
   try {
-    await pool.query(
-      "DELETE FROM login_attempts WHERE locked_until IS NOT NULL AND locked_until < now() - interval '1 day'",
-    );
-    await pool.query(
-      "DELETE FROM login_attempts WHERE locked_until IS NULL AND updated_at < now() - interval '1 day'",
-    );
-    const res = await pool.query(
-      "SELECT count, EXTRACT(EPOCH FROM locked_until) * 1000 AS locked_until_ms FROM login_attempts WHERE key = $1",
-      [key],
-    );
-    if (res.rowCount === 0) return null;
-    const lockedUntil = res.rows[0].locked_until_ms
-      ? Number(res.rows[0].locked_until_ms)
-      : 0;
-    if (lockedUntil > 0 && lockedUntil <= Date.now()) {
-      return null;
+    const schemaError = await ensureSchema();
+    if (schemaError) throw new Error(schemaError);
+    await purgeOldAttempts(pool);
+    // En orden: una IP ya bloqueada no sigue sumando al contador general.
+    for (const bucket of buckets) {
+      if (!(await reserveAttempt(pool, bucket))) return "locked";
     }
-    return {
-      count: Number(res.rows[0].count) || 0,
-      lockedUntil,
-    };
-  } catch (err) {
-    warnMemoryFallback("read", err);
-    return fallback();
+    return "allowed";
+  } catch (error) {
+    console.error("[auth] Ingreso rechazado: no se pudo contar el intento.", error);
+    return "unavailable";
   }
 }
 
-async function recordFailedAttempt(key: string, prev: AttemptRecord | null) {
-  const now = Date.now();
-  const next = {
-    count: (prev?.count ?? 0) + 1,
-    lockedUntil: 0,
-  };
-  if (next.count >= MAX_ATTEMPTS) {
-    next.lockedUntil = now + LOCK_MS;
-  }
+async function clearAll(buckets: LoginBucket[]): Promise<void> {
+  const keys = buckets.map((bucket) => bucket.key);
   const pool = await getPoolOrNull();
   if (!pool) {
-    warnMemoryFallback("pool-null:write");
-    memoryAttempts.set(key, next);
+    clearAttemptsInMemory(keys);
     return;
   }
   try {
-    await pool.query(
-      `INSERT INTO login_attempts (key, count, locked_until, updated_at)
-       VALUES ($1, $2, CASE WHEN ($3)::bigint > 0 THEN to_timestamp(($3)::bigint / 1000.0) ELSE NULL END, now())
-       ON CONFLICT (key) DO UPDATE SET
-         count = $2,
-         locked_until = CASE WHEN ($3)::bigint > 0 THEN to_timestamp(($3)::bigint / 1000.0) ELSE NULL END,
-         updated_at = now()`,
-      [key, next.count, next.lockedUntil],
-    );
-  } catch (err) {
-    warnMemoryFallback("write", err);
-    memoryAttempts.set(key, next);
-  }
-}
-
-async function clearAttempt(key: string) {
-  memoryAttempts.delete(key);
-  const pool = await getPoolOrNull();
-  if (!pool) return;
-  try {
-    await pool.query("DELETE FROM login_attempts WHERE key = $1", [key]);
-  } catch {
-    // Sin BD, el fallback en memoria ya se limpió.
+    await clearAttempts(pool, keys);
+  } catch (error) {
+    // El ingreso ya es válido; el contador vence solo.
+    console.error("[auth] No se pudieron limpiar los intentos.", error);
   }
 }
 
@@ -193,65 +88,60 @@ export async function login(
   _previous: LoginState,
   formData: FormData,
 ): Promise<LoginState> {
-  const ip = await getClientIp();
-  const now = Date.now();
-  const ipKey = `ip:${ip}`;
-
-  // Garantiza que la tabla login_attempts exista antes de leer/escribir
-  // intentos. Antes solo la creaban los servicios de contenido público, nunca
-  // el flujo de auth: si la tabla faltaba en prod, cada query fallaba y el
-  // lockout caía en silencio al Map en memoria (inefectivo en serverless).
-  // ensureSchema() es idempotente (CREATE TABLE IF NOT EXISTS) y no-op sin
-  // DATABASE_URL, así que no rompe build/dev. Devuelve el detalle del error
-  // (o null si OK) para loguearlo con prefijo [auth] DB schema-error.
-  const schemaError = await ensureSchema();
-  if (schemaError) {
-    warnMemoryFallback("schema", schemaError);
-  }
-
-  const [ipRecord, globalRecord] = await Promise.all([
-    readAttempt(ipKey),
-    readAttempt("global"),
-  ]);
-
-  if (
-    (ipRecord && ipRecord.lockedUntil > now) ||
-    (globalRecord && globalRecord.lockedUntil > now)
-  ) {
-    return {
-      error: "Demasiados intentos fallidos. Esperá unos minutos.",
-    };
-  }
-
   const expected = process.env.ADMIN_PASSWORD;
-  if (!expected) {
-    return {
-      error: "ADMIN_PASSWORD no está configurada en .env.local.",
-    };
+  if (!expected || !isAuthConfigured()) {
+    console.error("[auth] Falta ADMIN_PASSWORD o ADMIN_AUTH_SECRET.");
+    return { error: "El acceso no está configurado." };
+  }
+
+  const store = await cookies();
+  const deviceToken = store.get(deviceCookie.name)?.value;
+  const deviceId = readDeviceId(deviceToken);
+  const buckets: LoginBucket[] = deviceId
+    ? [{ key: `device:${deviceId}`, max: MAX_ATTEMPTS }]
+    : [
+        {
+          key: `ip:${rateLimitKey(getClientIp(await headers()))}`,
+          max: MAX_ATTEMPTS,
+        },
+        { key: "global", max: MAX_GLOBAL_ATTEMPTS },
+      ];
+
+  const reservation = await reserveAll(buckets);
+  if (reservation === "locked") {
+    return { error: "Demasiados intentos fallidos. Esperá unos minutos." };
+  }
+  if (reservation === "unavailable") {
+    return { error: "No se pudo verificar el acceso. Probá de nuevo en un rato." };
   }
 
   const input = formData.get("password");
-
-  if (typeof input === "string" && isValidPassword(input, expected)) {
-    await clearAttempt(ipKey);
-    // Un login exitoso demuestra humanidad: resetea tambien el contador
-    // global para no dejar el sitio en estado de gatillo facil.
-    await clearAttempt("global");
-    const store = await cookies();
-    store.set(sessionCookie.name, createSessionToken(), {
-      httpOnly: true,
-      sameSite: "lax",
-      secure: process.env.NODE_ENV === "production",
-      path: "/",
-      maxAge: sessionCookie.maxAge,
-    });
-    redirect("/admin");
+  if (typeof input !== "string" || !isValidPassword(input, expected)) {
+    return { error: "Contraseña incorrecta." };
   }
 
-  await recordFailedAttempt(ipKey, ipRecord);
-  await recordFailedAttempt("global", globalRecord);
+  await clearAll(buckets);
 
-  return { error: "Contraseña incorrecta." };
+  const secure = process.env.NODE_ENV === "production";
+  store.set(sessionCookie.name, createSessionToken(), {
+    httpOnly: true,
+    sameSite: "lax",
+    secure,
+    path: "/",
+    maxAge: sessionCookie.maxAge,
+  });
+  store.set(
+    deviceCookie.name,
+    deviceId && deviceToken ? deviceToken : createDeviceToken(),
+    {
+      httpOnly: true,
+      sameSite: "lax",
+      secure,
+      path: "/admin",
+      maxAge: deviceCookie.maxAge,
+    },
+  );
+  redirect("/admin");
 }
 
 export async function logout(): Promise<void> {

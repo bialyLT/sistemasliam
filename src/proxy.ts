@@ -4,11 +4,12 @@ import {
   sessionCookie,
   verifySessionToken,
 } from "@/features/admin/services/session";
+import { getClientIp, rateLimitKey } from "@/lib/client-ip";
 
 // Defensa en profundidad (edge): frena floods de POSTs contra /admin/login
 // antes de que lleguen a las Server Actions. Es complementario al bloqueo
 // persistente en BD de actions/auth.ts, que sigue siendo la proteccion real
-// (5 fallos -> bloqueo 15 min por IP + global).
+// (5 fallos por IP o navegador conocido y 30 en total -> bloqueo 15 min).
 // Umbral alto a proposito: un humano jamas hace 30 logins en 60 segundos,
 // pero un script de fuerza bruta si.
 //
@@ -26,16 +27,6 @@ const MAX_POSTS_PER_WINDOW = 30;
 
 const postHits = new Map<string, number[]>();
 
-function clientIp(request: NextRequest): string {
-  const h = request.headers;
-  return (
-    h.get("x-vercel-forwarded-for")?.split(",")[0]?.trim() ||
-    h.get("x-real-ip")?.trim() ||
-    h.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    "local"
-  );
-}
-
 function isFlooding(ip: string): boolean {
   const now = Date.now();
   const hits = (postHits.get(ip) ?? []).filter((t) => now - t < WINDOW_MS);
@@ -51,7 +42,7 @@ export function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
   if (pathname === "/admin/login") {
-    if (request.method === "POST" && isFlooding(clientIp(request))) {
+    if (request.method === "POST" && isFlooding(rateLimitKey(getClientIp(request.headers)))) {
       return new NextResponse("Demasiadas solicitudes. Intentá de nuevo en un minuto.", {
         status: 429,
         headers: { "Retry-After": "60" },

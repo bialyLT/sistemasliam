@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { GoBack } from "@/components/GoBack";
 import { ProjectDetail, getProjectBySlug } from "@/features/projects";
+import { serializeJsonLd } from "@/lib/json-ld";
 import { siteConfig } from "@/lib/site";
 
 type ProjectPageProps = PageProps<"/projects/[slug]">;
@@ -79,7 +80,7 @@ export default async function ProjectPage({ params }: ProjectPageProps) {
     <main className="mx-auto w-full max-w-5xl flex-1 px-6 py-16">
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(jsonLd) }}
       />
       <GoBack href="/projects" className="mb-10">
         Volver a proyectos

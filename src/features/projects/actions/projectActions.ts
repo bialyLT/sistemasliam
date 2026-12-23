@@ -1,6 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { parseProject } from "@/lib/content-validation";
 import { getPoolOrNull } from "@/lib/db";
 import { slugify } from "@/lib/utils";
 import { isAdminSession } from "@/features/admin/services/guard";
@@ -25,7 +26,7 @@ ON CONFLICT (slug) DO UPDATE SET
 `;
 
 export async function saveProject(
-  project: Project,
+  input: Project,
 ): Promise<ProjectMutationResult> {
   if (!(await isAdminSession())) {
     return { error: "Sesión expirada. Volvé a ingresar." };
@@ -37,6 +38,10 @@ export async function saveProject(
         "Base de datos no disponible. Configurá DATABASE_URL en .env.local.",
     };
   }
+
+  const parsed = parseProject(input);
+  if (parsed.error !== undefined) return { error: parsed.error };
+  const project = parsed.value;
 
   const slug = slugify(project.slug) || slugify(project.title);
   if (!slug) {

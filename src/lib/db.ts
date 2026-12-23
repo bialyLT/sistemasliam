@@ -33,7 +33,22 @@ function getPool(): Pool | null {
   return pool;
 }
 
+// Columnas que el código necesita. Si ya están, no se ejecuta ningún DDL.
+const REQUIRED_COLUMNS = [
+  "projects.slug",
+  "projects.seo_title",
+  "novedades.id",
+  "novedades.image_url",
+  "novedad_categorias.name",
+  "login_attempts.key",
+  "login_attempts.updated_at",
+];
+
+// Se envía como una sola consulta (una transacción). El candado evita que dos
+// instancias creen las tablas al mismo tiempo.
 const SCHEMA = `
+SELECT pg_advisory_xact_lock(720261223);
+
 CREATE TABLE IF NOT EXISTS projects (
   slug TEXT PRIMARY KEY,
   title TEXT NOT NULL,
@@ -69,36 +84,36 @@ CREATE TABLE IF NOT EXISTS login_attempts (
   locked_until TIMESTAMPTZ,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-`;
 
-export type QueryResult<T> = {
-  rows: T[];
-  rowCount: number;
-};
+ALTER TABLE novedades ADD COLUMN IF NOT EXISTS image_url TEXT;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS seo_title TEXT;
+ALTER TABLE login_attempts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+INSERT INTO novedad_categorias (name)
+SELECT DISTINCT category FROM novedades WHERE category IS NOT NULL
+ON CONFLICT (name) DO NOTHING;
+`;
 
 export async function getPoolOrNull(): Promise<Pool | null> {
   return getPool();
 }
 
-export async function ensureSchema(): Promise<string | null> {
-  const client = getPool();
-  if (!client) return "pool=null (DATABASE_URL ausente)";
+async function hasCurrentSchema(client: Pool): Promise<boolean> {
+  const result = await client.query<{ found: number }>(
+    `SELECT count(*)::int AS found
+     FROM unnest($1::text[]) AS required(name)
+     JOIN pg_attribute a
+       ON a.attrelid = to_regclass(split_part(required.name, '.', 1))
+      AND a.attname = split_part(required.name, '.', 2)
+      AND NOT a.attisdropped`,
+    [REQUIRED_COLUMNS],
+  );
+  return result.rows[0].found === REQUIRED_COLUMNS.length;
+}
+
+async function prepareSchema(client: Pool): Promise<string | null> {
   try {
-    await client.query(SCHEMA);
-    await client.query(
-      "ALTER TABLE novedades ADD COLUMN IF NOT EXISTS image_url TEXT",
-    );
-    await client.query(
-      "ALTER TABLE projects ADD COLUMN IF NOT EXISTS seo_title TEXT",
-    );
-    await client.query(
-      "ALTER TABLE login_attempts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now()",
-    );
-    await client.query(
-      `INSERT INTO novedad_categorias (name)
-       SELECT DISTINCT category FROM novedades WHERE category IS NOT NULL
-       ON CONFLICT (name) DO NOTHING`,
-    );
+    if (!(await hasCurrentSchema(client))) await client.query(SCHEMA);
     return null;
   } catch (error) {
     const code =
@@ -116,4 +131,20 @@ export async function ensureSchema(): Promise<string | null> {
     console.error("[db] ensureSchema failed:", detail, error);
     return detail;
   }
+}
+
+let schemaReady: Promise<string | null> | null = null;
+
+/**
+ * Prepara las tablas una sola vez por proceso y no en cada visita. Devuelve
+ * null si están listas o el detalle del error; si falla, se reintenta después.
+ */
+export function ensureSchema(): Promise<string | null> {
+  const client = getPool();
+  if (!client) return Promise.resolve("pool=null (DATABASE_URL ausente)");
+  schemaReady ??= prepareSchema(client).then((detail) => {
+    if (detail) schemaReady = null;
+    return detail;
+  });
+  return schemaReady;
 }
